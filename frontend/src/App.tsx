@@ -80,7 +80,7 @@ function App() {
         </>
       ) : (
         <div className="flex justify-center mt-20">
-          <GoogleButton setIsAuthenticated={setIsAuthenticated} />
+          <GoogleButton  />
         </div>
       )}
     </section>

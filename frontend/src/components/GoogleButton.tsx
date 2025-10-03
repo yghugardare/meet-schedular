@@ -1,14 +1,10 @@
 import axios from "axios";
-export function GoogleButton({
-  setIsAuthenticated,
-}: {
-  setIsAuthenticated: (value: boolean) => void;
-}) {
+export function GoogleButton() {
   const handleGoogleLogin = async () => {
     const response = await axios.get("http://localhost:3000/auth/google");
     console.log(response);
     window.location.href = response.data.authUrl;
-    setIsAuthenticated(true);
+    // setIsAuthenticated(true);
   };
   return (
     <button

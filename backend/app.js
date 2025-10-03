@@ -1,12 +1,26 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import session from "express-session";
+// import session from "express-session";
 import { google } from "googleapis";
+import { createClient } from "redis";
+import session from "express-session";
+import { RedisStore } from "connect-redis";
+
+import { PrismaClient } from "./generated/prisma/index.js";
 
 dotenv.config();
 
 const app = express();
+export const prisma = new PrismaClient();
+// const RedisStore = createStore(session);
+
+const redisClient = createClient({
+  url: process.env.REDIS_URL || "redis://127.0.0.1:6379",
+});
+const sessionStore = new RedisStore({ client: redisClient });
+redisClient.on("error", (err) => console.error("Redis Client Error", err));
+// await redisClient.connect();
 
 app.use(
   cors({
@@ -17,13 +31,14 @@ app.use(
 // session to store user info
 app.use(
   session({
+    store: sessionStore,
     secret: process.env.SESSION_SECRET || "default-secret",
     resave: false,
     saveUninitialized: true,
     cookie: {
       secure: false,
       httpOnly: true,
-      maxAge: 24 * 60 * 60 * 1000,
+      maxAge: 365 * 24 * 60 * 60 * 1000,
     },
   })
 );
@@ -37,74 +52,13 @@ const oauth2Client = new google.auth.OAuth2(
 );
 
 const calendar = google.calendar({ version: "v3", auth: oauth2Client });
+
 const scopes = [
   "https://www.googleapis.com/auth/calendar",
   "https://www.googleapis.com/auth/userinfo.email",
   "https://www.googleapis.com/auth/userinfo.profile",
-  //   "https://www.googleapis.com/auth/calendar.freebusy",
-  //   "https://www.googleapis.com/auth/calendar.events.readonly",
-  //   "https://www.googleapis.com/auth/calendar.events.public.readonly",
-  //   "https://www.googleapis.com/auth/calendar.events.settings.readonly",
-  //   "https://www.googleapis.com/auth/calendar.app.created",
-  //   "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 ];
 
-app.get("/auth/google", (req, res) => {
-  const authUrl = oauth2Client.generateAuthUrl({
-    access_type: "offline",
-    scope: scopes,
-    prompt: "consent",
-  });
-  res.json({ authUrl });
-});
-
-app.get("/auth/google/callback", async (req, res) => {
-  const { code } = req.query;
-  try {
-    const { tokens } = await oauth2Client.getToken(code);
-    oauth2Client.setCredentials(tokens);
-    const oauth2 = google.oauth2({ version: "v2", auth: oauth2Client });
-    const { data: userInfo } = await oauth2.userinfo.get();
-    req.session.user = {
-      id: userInfo.id,
-      name: userInfo.name,
-      email: userInfo.email,
-      picture: userInfo.picture,
-    };
-    req.session.tokens = tokens;
-    res.redirect(`${process.env.FRONTEND_URL}?auth=success`);
-  } catch (error) {
-    console.error("OAuth callback error:", error);
-    res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
-  }
-});
-
-app.get("/auth/user", (req, res) => {
-  if (!req.session.user) {
-    return res.status(401).json({ error: "Not authenticated" });
-  }
-
-  res.status(200).json({
-    user: req.session.user,
-    isAuthenticated: true,
-  });
-});
-
-app.post("/auth/logout", (req, res) => {
-  req.session.destroy((err) => {
-    if (err) {
-      return res.status(500).json({ error: "Logout failed" });
-    }
-
-    res.clearCookie("connect.sid", {
-      httpOnly: true,
-      secure: false, // true in production with HTTPS
-      sameSite: "lax", // match how the cookie was set
-    });
-
-    res.json({ message: "Logged out successfully" });
-  });
-});
 
 const parseTimeSlot = (timeSlot, date) => {
   try {
@@ -276,91 +230,280 @@ const createCalendarEvent = async (title, startTime, endTime, accessToken) => {
   }
 };
 
+// middleware to refresh access token
+const refreshAccessToken = async (req, res, next) => {
+  if (!req.session.tokens) {
+    return next();
+  }
+
+  if (isAccessTokenExpired(req.session.tokens)) {
+    try {
+      const userRecord = await prisma.user.findUnique({
+        where: {
+          googleId: req.session.user.id,
+        },
+        select: {
+          refreshToken: true,
+        },
+      });
+      const permanentRefreshToken = userRecord.refreshToken;
+      if (!permanentRefreshToken) {
+        // No refresh token means user needs to re-authenticate
+        req.session.destroy(() =>
+          res
+            .status(401)
+            .json({ error: "Session expired. No permanent token found." })
+        );
+        return;
+      }
+      // 2. Use the refresh token to get a new access token
+      oauth2Client.setCredentials({ refresh_token: permanentRefreshToken });
+      const { credentials } = await oauth2Client.refreshAccessToken();
+
+      // 3. Update the session with the new access token and expiry
+      req.session.tokens = {
+        ...req.session.tokens, // Keep the old refresh token
+        access_token: credentials.access_token,
+        expiry_date: credentials.expiry_date,
+        // If Google issues a new refresh token (rarely), store it permanently.
+        refresh_token: credentials.refresh_token ?? permanentRefreshToken,
+      };
+      // 4. If refresh token was issued, add it
+      if (credentials.refresh_token) {
+        await prisma.user.update({
+          where: {
+            googleId: req.session.user.id,
+          },
+          data: {
+            refreshToken: credentials.refresh_token,
+          },
+        });
+      }
+      console.log(
+        `✅ Access Token Refreshed for user ${req.session.user.email}`
+      );
+    } catch (error) {
+      console.error("❌ Token refresh failed:", error.message);
+      // Refresh failed (token might be revoked). Force re-login.
+      req.session.destroy(() =>
+        res
+          .status(401)
+          .json({ error: "Authentication failed. Please re-login." })
+      );
+      return;
+    }
+  }
+
+  next();
+};
+const isAccessTokenExpired = (tokens) => {
+  if (!tokens || !tokens.expiry_date) return true;
+  // 5 min buffer
+  const fiveMinutesInMs = 5 * 60 * 1000;
+
+  return tokens.expiry_date - fiveMinutesInMs < Date.now();
+};
+
 const requireAuth = (req, res, next) => {
-  if (!req.session.user) {
+  if (!req.session.user || !req.session.tokens?.access_token) {
     return res.status(401).json({
       message: "Unauthorized",
     });
   }
   next();
 };
-app.post("/api/schedule-meeting", requireAuth, async (req, res) => {
+
+app.get("/auth/google", (req, res) => {
+  const authUrl = oauth2Client.generateAuthUrl({
+    access_type: "offline",
+    scope: scopes,
+    prompt: "consent",
+  });
+  res.json({ authUrl });
+});
+
+app.get("/auth/google/callback", async (req, res) => {
+  const { code } = req.query;
   try {
-    const { title, date, timeSlot } = req.body;
+    const { tokens } = await oauth2Client.getToken(code);
+    oauth2Client.setCredentials(tokens);
+    const oauth2 = google.oauth2({ version: "v2", auth: oauth2Client });
+    const { data: userInfo } = await oauth2.userinfo.get();
 
-    // Validate request body
-    if (!title || !date || !timeSlot) {
-      return res.status(400).json({
-        message: "Missing required fields: title, date, timeSlot",
-      });
-    }
-
-    if (!timeSlot.from || !timeSlot.to) {
-      return res.status(400).json({
-        message: "TimeSlot must include both from and to fields",
-      });
-    }
-
-    const userEmail = req.session.user.email;
-    const accessToken = req.session.tokens.access_token;
-
-    // ✅ Parse new timeSlot format
-    const { start: startTime, end: endTime } = parseTimeSlot(timeSlot, date);
-
-    // Check calendar conflicts
-    const { hasConflict } = await checkCalendarConflicts(
-      userEmail,
-      startTime,
-      endTime,
-      accessToken
-    );
-
-    if (hasConflict) {
-      return res.status(409).json({
-        message:
-          "Cannot schedule for this date and slot as you already have another meet",
-      });
-    }
-
-    // Create calendar event with Google Meet
-    const createdEvent = await createCalendarEvent(
-      title,
-      startTime,
-      endTime,
-      accessToken
-    );
-
-    // ✅ Enhanced success response
-    res.status(200).json({
-      message: "Meeting scheduled for given date and slot",
-      event: {
-        id: createdEvent.id,
-        title: createdEvent.summary,
-        date: date,
-        timeSlot: {
-          from: timeSlot.from,
-          to: timeSlot.to,
-        },
-        startTime: createdEvent.start.dateTime,
-        endTime: createdEvent.end.dateTime,
-        meetLink:
-          createdEvent.conferenceData?.entryPoints?.[0]?.uri ||
-          "Meet link generating...",
-        calendarLink: createdEvent.htmlLink,
+    const user = await prisma.user.upsert({
+      where: {
+        googleId: userInfo.id,
+      },
+      update: {
+        name: userInfo.name,
+        email: userInfo.email,
+        picture: userInfo.picture,
+        // refresh token sent on first login
+        refreshToken: tokens.refresh_token ?? undefined,
+      },
+      create: {
+        googleId: userInfo.id,
+        email: userInfo.email,
+        name: userInfo.name,
+        picture: userInfo.picture,
+        refreshToken: tokens.refresh_token,
       },
     });
+    req.session.user = {
+      id: user.googleId,
+      name: user.name,
+      email: user.email,
+      picture: user.picture,
+    };
+    req.session.tokens = tokens;
+    console.log(tokens.expiry_date);
+    res.redirect(`${process.env.FRONTEND_URL}?auth=success`);
   } catch (error) {
-    console.error("Error scheduling meeting:", error);
-    res.status(500).json({
-      message: error.message || "Internal server error",
-    });
+    console.error("OAuth callback error:", error);
+    res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
   }
 });
+
+
+app.get("/auth/user", refreshAccessToken, (req, res) => {
+  if (!req.session.user) {
+    return res.status(401).json({ error: "Not authenticated" });
+  }
+
+  res.status(200).json({
+    user: req.session.user,
+    isAuthenticated: true,
+  });
+});
+
+app.post("/auth/logout", (req, res) => {
+  req.session.destroy((err) => {
+    if (err) {
+      return res.status(500).json({ error: "Logout failed" });
+    }
+
+    res.clearCookie("connect.sid", {
+      httpOnly: true,
+      secure: false, // true in production with HTTPS
+      sameSite: "lax", // match how the cookie was set
+    });
+
+    res.json({ message: "Logged out successfully" });
+  });
+});
+
+app.post(
+  "/api/schedule-meeting",
+  refreshAccessToken,
+  requireAuth,
+  async (req, res) => {
+    try {
+      const { title, date, timeSlot } = req.body;
+
+      // Validate request body
+      if (!title || !date || !timeSlot) {
+        return res.status(400).json({
+          message: "Missing required fields: title, date, timeSlot",
+        });
+      }
+
+      if (!timeSlot.from || !timeSlot.to) {
+        return res.status(400).json({
+          message: "TimeSlot must include both from and to fields",
+        });
+      }
+
+      const userEmail = req.session.user.email;
+      const accessToken = req.session.tokens.access_token;
+
+      // ✅ Parse new timeSlot format
+      const { start: startTime, end: endTime } = parseTimeSlot(timeSlot, date);
+
+      // Check calendar conflicts
+      const { hasConflict } = await checkCalendarConflicts(
+        userEmail,
+        startTime,
+        endTime,
+        accessToken
+      );
+
+      if (hasConflict) {
+        return res.status(409).json({
+          message:
+            "Cannot schedule for this date and slot as you already have another meet",
+        });
+      }
+
+      // Create calendar event with Google Meet
+      const createdEvent = await createCalendarEvent(
+        title,
+        startTime,
+        endTime,
+        accessToken
+      );
+
+      // ✅ Enhanced success response
+      res.status(200).json({
+        message: "Meeting scheduled for given date and slot",
+        event: {
+          id: createdEvent.id,
+          title: createdEvent.summary,
+          date: date,
+          timeSlot: {
+            from: timeSlot.from,
+            to: timeSlot.to,
+          },
+          startTime: createdEvent.start.dateTime,
+          endTime: createdEvent.end.dateTime,
+          meetLink:
+            createdEvent.conferenceData?.entryPoints?.[0]?.uri ||
+            "Meet link generating...",
+          calendarLink: createdEvent.htmlLink,
+        },
+      });
+    } catch (error) {
+      console.error("Error scheduling meeting:", error);
+      res.status(500).json({
+        message: error.message || "Internal server error",
+      });
+    }
+  }
+);
 
 app.get("/", (req, res) => {
   res.json({ message: "Hello World!" });
 });
 
-app.listen(3000, () => {
-  console.log("Server started on port 3000");
+// Startup logic
+async function startServer() {
+  try {
+    // 1. Connect to PostgreSQL
+    await prisma.$connect();
+    console.log("✅ PostgreSQL connected");
+
+    // 2. Connect to Redis (ONLY ONCE)
+    await redisClient.connect();
+    console.log("✅ Redis connected");
+
+    // 3. Start server
+    const PORT = process.env.PORT || 3000;
+    app.listen(PORT, () => {
+      console.log(`🚀 Server running at http://localhost:${PORT}`);
+    });
+  } catch (err) {
+    console.error("❌ Startup error:", err);
+    await prisma.$disconnect();
+    await redisClient.quit();
+    process.exit(1);
+  }
+}
+
+// Handle graceful shutdown
+process.on("SIGINT", async () => {
+  console.log("\n🛑 Shutting down gracefully...");
+  await prisma.$disconnect();
+  await redisClient.quit();
+  process.exit(0);
 });
+
+startServer();
